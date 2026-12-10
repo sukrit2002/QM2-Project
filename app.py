@@ -24,7 +24,158 @@ st.set_page_config(
     page_title="CVRP Decision-Support System",
     page_icon="🚚",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
+
+
+def _inject_custom_css() -> None:
+    """Inject cohesive executive styling for cards, badges, and layout."""
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            padding-top: 1.5rem;
+            padding-bottom: 2.5rem;
+        }
+        .hero-card {
+            background: linear-gradient(135deg, #0F4C81 0%, #1E3A5F 100%);
+            color: #FFFFFF;
+            padding: 1.5rem 1.8rem;
+            border-radius: 14px;
+            margin-bottom: 1.25rem;
+            box-shadow: 0 6px 20px rgba(15, 76, 129, 0.16);
+        }
+        .hero-title {
+            font-size: 1.65rem;
+            font-weight: 700;
+            margin: 0 0 0.35rem 0;
+            letter-spacing: -0.01em;
+        }
+        .hero-sub {
+            font-size: 0.96rem;
+            color: #E2E8F0;
+            margin: 0;
+        }
+        [data-testid="stMetric"] {
+            background-color: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-radius: 12px;
+            padding: 0.85rem 1rem;
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+        }
+        [data-testid="stMetricLabel"] {
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: #475569;
+        }
+        [data-testid="stMetricValue"] {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #0F172A;
+        }
+        .badge-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            align-items: center;
+            margin: 0.35rem 0 0.9rem 0;
+        }
+        .pill {
+            display: inline-block;
+            padding: 0.28rem 0.75rem;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+        }
+        .pill-feasible {
+            background-color: #DCFCE7;
+            color: #166534;
+            border: 1px solid #86EFAC;
+        }
+        .pill-infeasible {
+            background-color: #FEE2E2;
+            color: #991B1B;
+            border: 1px solid #FCA5A5;
+        }
+        .pill-benchmark {
+            background-color: #DBEAFE;
+            color: #1E40AF;
+            border: 1px solid #93C5FD;
+        }
+        .pill-scenario {
+            background-color: #FEF3C7;
+            color: #92400E;
+            border: 1px solid #FCD34D;
+        }
+        .pill-meta {
+            background-color: #F1F5F9;
+            color: #334155;
+            border: 1px solid #CBD5E1;
+            font-weight: 600;
+        }
+        .step-card {
+            background: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-top: 4px solid #0F4C81;
+            border-radius: 12px;
+            padding: 1.15rem 1.2rem;
+            height: 100%;
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+        }
+        .step-num {
+            font-size: 0.75rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            color: #0F4C81;
+            margin-bottom: 0.25rem;
+        }
+        .step-title {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin-bottom: 0.4rem;
+        }
+        .step-desc {
+            font-size: 0.88rem;
+            color: #475569;
+            margin: 0;
+            line-height: 1.45;
+        }
+        .sidebar-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.45rem;
+            margin-top: 0.4rem;
+        }
+        .sidebar-kv {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            padding: 0.45rem 0.6rem;
+        }
+        .sidebar-k {
+            font-size: 0.70rem;
+            color: #64748B;
+            text-transform: uppercase;
+            font-weight: 600;
+        }
+        .sidebar-v {
+            font-size: 0.92rem;
+            color: #0F172A;
+            font-weight: 700;
+        }
+        .inspector-card {
+            background: #F8FAFC;
+            border: 1px solid #CBD5E1;
+            border-radius: 12px;
+            padding: 1rem 1.2rem;
+            margin-top: 0.5rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _clear_session_data() -> None:
@@ -63,7 +214,7 @@ def _build_route_dataframe(instance: CVRPInstance, result: SolveResult) -> pd.Da
                 "Distance (EUC_2D)": dist_r,
                 "Load": load_r,
                 "Capacity": cap,
-                "Utilization (%)": round(util_pct, 1) if util_pct is not None else None,
+                "Utilization (%)": round(util_pct, 1) if util_pct is not None else 0.0,
                 "Visit Sequence": " → ".join(map(str, route)),
             }
         )
@@ -74,17 +225,30 @@ def _plot_routes(
     instance: CVRPInstance,
     result: SolveResult,
     selected_routes: list[str] | None = None,
+    scale_by_demand: bool = False,
+    show_arrows: bool = False,
     title: str = "Vehicle Routes & Customer Locations",
 ) -> go.Figure:
-    """Create an interactive Plotly coordinate map of the depot, customers, and routes."""
+    """Create an executive Plotly coordinate map of the depot, customers, and routes."""
     fig = go.Figure()
-    palette = px.colors.qualitative.Dark24 + px.colors.qualitative.Light24
+    palette = (
+        px.colors.qualitative.Bold
+        + px.colors.qualitative.Safe
+        + px.colors.qualitative.Dark24
+    )
 
-    # Plot customer nodes as base layer
+    max_dem = max((instance.demands[c] for c in instance.customer_ids), default=1) or 1
+
     cust_x = [instance.coords[cid][0] for cid in instance.customer_ids]
     cust_y = [instance.coords[cid][1] for cid in instance.customer_ids]
+    cust_sizes = (
+        [5 + 10 * (instance.demands[cid] / max_dem) for cid in instance.customer_ids]
+        if scale_by_demand
+        else 6
+    )
     cust_text = [
-        f"Customer {cid}<br>Demand: {instance.demands[cid]}<br>Coords: ({instance.coords[cid][0]}, {instance.coords[cid][1]})"
+        f"<b>Customer {cid}</b><br>Demand: {instance.demands[cid]}<br>"
+        f"Coords: ({instance.coords[cid][0]}, {instance.coords[cid][1]})"
         for cid in instance.customer_ids
     ]
     fig.add_trace(
@@ -92,14 +256,14 @@ def _plot_routes(
             x=cust_x,
             y=cust_y,
             mode="markers",
-            name="Customers",
-            marker=dict(size=6, color="#64748b", opacity=0.65),
+            name="All Customers",
+            marker=dict(size=cust_sizes, color="#94A3B8", opacity=0.45),
             text=cust_text,
             hoverinfo="text",
         )
     )
 
-    # Plot routes
+    annotations: list[dict[str, Any]] = []
     for idx, route in enumerate(result.routes):
         route_label = f"Route {idx + 1}"
         if selected_routes and route_label not in selected_routes:
@@ -110,11 +274,12 @@ def _plot_routes(
         hover_labels = []
         for seq_pos, nid in enumerate(route):
             if nid == instance.depot_id:
-                hover_labels.append(f"{route_label} | Depot {nid}")
+                hover_labels.append(f"<b>{route_label}</b><br>Depot {nid}")
             else:
                 hover_labels.append(
-                    f"{route_label} | Stop #{seq_pos}<br>"
-                    f"Customer {nid} | Demand: {instance.demands[nid]}"
+                    f"<b>{route_label}</b> | Stop #{seq_pos}<br>"
+                    f"Customer {nid}<br>Demand: {instance.demands[nid]}<br>"
+                    f"Coords: ({instance.coords[nid][0]}, {instance.coords[nid][1]})"
                 )
         dist_r = (
             result.validation.route_distances[idx]
@@ -126,20 +291,49 @@ def _plot_routes(
             if idx < len(result.validation.route_loads)
             else "?"
         )
+        marker_sizes = (
+            [
+                10 if nid == instance.depot_id else 5 + 9 * (instance.demands[nid] / max_dem)
+                for nid in route
+            ]
+            if scale_by_demand
+            else 6
+        )
         fig.add_trace(
             go.Scatter(
                 x=rx,
                 y=ry,
                 mode="lines+markers",
-                name=f"{route_label} (d={dist_r}, load={load_r})",
-                line=dict(width=2, color=color),
-                marker=dict(size=6, color=color),
+                name=f"{route_label} (d={dist_r}, ld={load_r})",
+                line=dict(width=2.1, color=color),
+                marker=dict(size=marker_sizes, color=color, line=dict(width=0.6, color="#FFFFFF")),
                 text=hover_labels,
                 hoverinfo="text",
             )
         )
+        if show_arrows and len(route) >= 3:
+            for u, v in zip(route[:-1], route[1:]):
+                x0, y0 = instance.coords[u]
+                x1, y1 = instance.coords[v]
+                annotations.append(
+                    dict(
+                        ax=x0,
+                        ay=y0,
+                        x=x1,
+                        y=y1,
+                        xref="x",
+                        yref="y",
+                        axref="x",
+                        ayref="y",
+                        showarrow=True,
+                        arrowhead=2,
+                        arrowsize=1.0,
+                        arrowwidth=1.4,
+                        arrowcolor=color,
+                        opacity=0.75,
+                    )
+                )
 
-    # Plot depot on top
     dx, dy = instance.coords[instance.depot_id]
     fig.add_trace(
         go.Scatter(
@@ -148,26 +342,107 @@ def _plot_routes(
             mode="markers",
             name=f"Depot ({instance.depot_id})",
             marker=dict(
-                size=14,
-                color="#dc2626",
-                symbol="star",
-                line=dict(width=1.5, color="#ffffff"),
+                size=22,
+                color="rgba(220, 38, 38, 0.20)",
+                symbol="circle",
             ),
-            text=[f"Depot {instance.depot_id}<br>Coords: ({dx}, {dy})"],
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[dx],
+            y=[dy],
+            mode="markers",
+            name=f"Depot ({instance.depot_id})",
+            marker=dict(
+                size=15,
+                color="#DC2626",
+                symbol="star",
+                line=dict(width=1.5, color="#FFFFFF"),
+            ),
+            text=[f"<b>Depot {instance.depot_id}</b><br>Coords: ({dx}, {dy})"],
             hoverinfo="text",
         )
     )
 
     fig.update_layout(
-        title=title,
-        xaxis_title="X Coordinate",
-        yaxis_title="Y Coordinate",
-        height=600,
-        legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
-        margin=dict(l=40, r=40, t=50, b=40),
+        title=dict(text=title, font=dict(size=16, color="#0F172A")),
+        xaxis=dict(title="X Coordinate", gridcolor="#E2E8F0", zerolinecolor="#CBD5E1"),
+        yaxis=dict(title="Y Coordinate", gridcolor="#E2E8F0", zerolinecolor="#CBD5E1"),
+        plot_bgcolor="#F8FAFC",
+        paper_bgcolor="#FFFFFF",
+        height=580,
+        annotations=annotations,
+        legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02, font=dict(size=11)),
+        margin=dict(l=40, r=40, t=55, b=40),
         hovermode="closest",
     )
     fig.update_yaxes(scaleanchor="x", scaleratio=1)
+    return fig
+
+
+def _plot_utilization_chart(df_routes: pd.DataFrame) -> go.Figure:
+    """Bar chart of vehicle capacity utilization sorted descending with 100% line."""
+    df_sorted = df_routes.sort_values("Utilization (%)", ascending=True)
+    fig = go.Figure(
+        go.Bar(
+            x=df_sorted["Utilization (%)"],
+            y=df_sorted["Vehicle"],
+            orientation="h",
+            marker=dict(
+                color=df_sorted["Utilization (%)"],
+                colorscale=[[0.0, "#93C5FD"], [0.6, "#0F4C81"], [1.0, "#059669"]],
+                cmin=0,
+                cmax=100,
+            ),
+            text=[f"{v:.1f}%" for v in df_sorted["Utilization (%)"]],
+            textposition="outside",
+            hovertemplate="<b>%{y}</b><br>Utilization: %{x:.1f}%<extra></extra>",
+        )
+    )
+    fig.add_vline(
+        x=100,
+        line_dash="dash",
+        line_color="#DC2626",
+        annotation_text="100% Capacity",
+        annotation_position="top right",
+    )
+    fig.update_layout(
+        title=dict(text="Vehicle Capacity Utilization (%)", font=dict(size=14, color="#0F172A")),
+        xaxis=dict(title="Utilization (%)", range=[0, 115], gridcolor="#E2E8F0"),
+        yaxis=dict(title="", tickfont=dict(size=10)),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(320, min(560, 18 * len(df_sorted) + 100)),
+        margin=dict(l=20, r=30, t=45, b=35),
+    )
+    return fig
+
+
+def _plot_distance_vs_stops(df_routes: pd.DataFrame) -> go.Figure:
+    """Scatter chart of Route Distance vs. Customers Served, sized by Load."""
+    fig = px.scatter(
+        df_routes,
+        x="Customers",
+        y="Distance (EUC_2D)",
+        size="Load",
+        color="Utilization (%)",
+        color_continuous_scale="Teal",
+        hover_name="Vehicle",
+        hover_data={"Load": True, "Capacity": True, "Utilization (%)": True},
+        title="Route Distance vs. Customer Stops",
+    )
+    fig.update_layout(
+        title_font=dict(size=14, color="#0F172A"),
+        xaxis=dict(title="Customers Served", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Route Distance (EUC_2D)", gridcolor="#E2E8F0"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=380,
+        margin=dict(l=20, r=20, t=45, b=35),
+    )
     return fig
 
 
@@ -176,7 +451,24 @@ def _render_result_view(
     result: SolveResult,
     key_prefix: str,
 ) -> None:
-    """Render KPIs, validation status, route map, and vehicle breakdown table."""
+    """Render status badges, KPIs, route map, managerial charts, breakdown table, and inspector."""
+    feas_badge = (
+        '<span class="pill pill-feasible">FEASIBLE</span>'
+        if result.is_feasible
+        else '<span class="pill pill-infeasible">INFEASIBLE</span>'
+    )
+    mode_badge_cls = "pill-benchmark" if "Benchmark" in result.mode_label else "pill-scenario"
+    mode_badge = f'<span class="pill {mode_badge_cls}">{result.mode_label.upper()}</span>'
+    meta_badges = (
+        f'<span class="pill pill-meta">Seed: {result.seed}</span>'
+        f'<span class="pill pill-meta">Limit: {result.time_limit_seconds:.0f}s</span>'
+        f'<span class="pill pill-meta">Iterations: {result.iterations_completed:,}</span>'
+    )
+    st.markdown(
+        f'<div class="badge-row">{feas_badge}{mode_badge}{meta_badges}</div>',
+        unsafe_allow_html=True,
+    )
+
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric(
         "Total Integer Distance",
@@ -190,19 +482,16 @@ def _render_result_view(
         if result.time_to_best_seconds is not None
         else "N/A",
     )
-    col5.metric(
-        "Validation Status",
-        "FEASIBLE" if result.is_feasible else "INFEASIBLE",
+    avg_util = (
+        sum(ld / result.effective_capacity * 100.0 for ld in result.validation.route_loads)
+        / len(result.validation.route_loads)
+        if result.validation.route_loads and result.effective_capacity > 0
+        else 0.0
     )
+    col5.metric("Avg Fleet Utilization", f"{avg_util:.1f}%")
 
-    if result.is_feasible:
-        st.success(
-            f"**{result.mode_label}** — {result.status_message} "
-            f"(Seed: `{result.seed}`, Time Limit: `{result.time_limit_seconds:.1f}s`, "
-            f"Iterations: `{result.iterations_completed}`)"
-        )
-    else:
-        st.error(f"**{result.mode_label}** — {result.status_message}")
+    if not result.is_feasible:
+        st.error(result.status_message)
         if result.validation.errors:
             with st.expander("Validation Details", expanded=True):
                 for err in result.validation.errors:
@@ -213,23 +502,79 @@ def _render_result_view(
 
     df_routes = _build_route_dataframe(instance, result)
     route_names = df_routes["Vehicle"].tolist()
-    selected = st.multiselect(
-        "Filter routes on map (leave empty to show all routes)",
-        options=route_names,
-        default=[],
-        key=f"{key_prefix}_route_filter",
-    )
 
-    fig = _plot_routes(
+    ctrl1, ctrl2, ctrl3 = st.columns([3, 1.2, 1.2])
+    with ctrl1:
+        selected = st.multiselect(
+            "Filter routes on map (leave empty to show all routes)",
+            options=route_names,
+            default=[],
+            key=f"{key_prefix}_route_filter",
+        )
+    with ctrl2:
+        scale_dem = st.checkbox(
+            "Size nodes by demand",
+            value=False,
+            key=f"{key_prefix}_scale_dem",
+        )
+    with ctrl3:
+        show_arrows = st.checkbox(
+            "Show direction arrows",
+            value=bool(selected),
+            key=f"{key_prefix}_show_arrows",
+            help="Best used when filtering 1–5 routes.",
+        )
+
+    fig_map = _plot_routes(
         instance,
         result,
         selected_routes=selected if selected else None,
-        title=f"{result.mode_label}: {instance.name}",
+        scale_by_demand=scale_dem,
+        show_arrows=show_arrows,
+        title=f"{result.mode_label} — {instance.name}",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig_map, use_container_width=True)
+
+    chart_l, chart_r = st.columns(2)
+    with chart_l:
+        st.plotly_chart(_plot_utilization_chart(df_routes), use_container_width=True)
+    with chart_r:
+        st.plotly_chart(_plot_distance_vs_stops(df_routes), use_container_width=True)
+
+    st.subheader("Single-Route Inspector")
+    chosen_route = st.selectbox(
+        "Select a vehicle route to inspect stop-by-stop",
+        options=route_names,
+        key=f"{key_prefix}_inspector_select",
+    )
+    r_idx = route_names.index(chosen_route)
+    r_row = df_routes.iloc[r_idx]
+    ic1, ic2, ic3, ic4 = st.columns(4)
+    ic1.metric("Stops (Customers)", int(r_row["Customers"]))
+    ic2.metric("Route Distance", f"{int(r_row['Distance (EUC_2D)']):,}")
+    ic3.metric("Route Load / Cap", f"{r_row['Load']} / {r_row['Capacity']}")
+    ic4.metric("Utilization", f"{r_row['Utilization (%)']:.1f}%")
+    st.markdown(
+        f'<div class="inspector-card"><strong>Visit Sequence:</strong><br>'
+        f'<code>{r_row["Visit Sequence"]}</code></div>',
+        unsafe_allow_html=True,
+    )
 
     st.subheader("Vehicle-Wise Route Breakdown")
-    st.dataframe(df_routes, use_container_width=True, hide_index=True)
+    st.dataframe(
+        df_routes,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Distance (EUC_2D)": st.column_config.NumberColumn(format="%d"),
+            "Utilization (%)": st.column_config.ProgressColumn(
+                "Utilization (%)",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f%%",
+            ),
+        },
+    )
 
     csv_bytes = df_routes.to_csv(index=False).encode("utf-8")
     st.download_button(
@@ -242,10 +587,19 @@ def _render_result_view(
 
 
 def main() -> None:
-    st.title("Vehicle Routing Decision-Support System (CVRP)")
-    st.caption(
-        "Interactive Capacitated Vehicle Routing Problem solver, route visualizer, "
-        "and operational scenario comparator."
+    _inject_custom_css()
+
+    st.markdown(
+        """
+        <div class="hero-card">
+            <div class="hero-title">🚚 Vehicle Routing Decision-Support System</div>
+            <p class="hero-sub">
+                Executive Capacitated Vehicle Routing (CVRP) optimizer, route visualizer,
+                and operational scenario comparator — solving up to 400+ customers in ≤ 30 seconds.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
     with st.sidebar:
@@ -286,13 +640,19 @@ def main() -> None:
             min_vehicles = math.ceil(total_demand / instance.capacity)
             st.divider()
             st.subheader("Instance Summary")
-            st.write(f"**Name:** {instance.name}")
-            st.write(f"**Customers:** {len(instance.customer_ids)}")
-            st.write(f"**Depot ID:** {instance.depot_id}")
-            st.write(f"**Vehicle Capacity:** {instance.capacity}")
-            st.write(f"**Total Demand:** {total_demand}")
-            st.write(f"**Min Theoretical Vehicles:** {min_vehicles}")
-            st.write(f"**Edge Weight Type:** {instance.edge_weight_type}")
+            st.markdown(
+                f"""
+                <div class="sidebar-grid">
+                    <div class="sidebar-kv"><div class="sidebar-k">Instance</div><div class="sidebar-v">{instance.name}</div></div>
+                    <div class="sidebar-kv"><div class="sidebar-k">Customers</div><div class="sidebar-v">{len(instance.customer_ids)}</div></div>
+                    <div class="sidebar-kv"><div class="sidebar-k">Capacity</div><div class="sidebar-v">{instance.capacity}</div></div>
+                    <div class="sidebar-kv"><div class="sidebar-k">Total Demand</div><div class="sidebar-v">{total_demand:,}</div></div>
+                    <div class="sidebar-kv"><div class="sidebar-k">Depot ID</div><div class="sidebar-v">{instance.depot_id}</div></div>
+                    <div class="sidebar-kv"><div class="sidebar-k">Min Vehicles</div><div class="sidebar-v">{min_vehicles}</div></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
             st.divider()
             st.subheader("2. Default Benchmark Mode")
@@ -315,25 +675,67 @@ def main() -> None:
         return
 
     if instance is None:
-        st.markdown(
-            """
-            ### Getting Started
-            Upload a compatible `.vrp` file in the sidebar to begin.
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">Step 1</div>
+                    <div class="step-title">Upload .vrp Instance</div>
+                    <p class="step-desc">
+                        Select any standard TSPLIB/CVRPLIB single-depot <code>EUC_2D</code>
+                        <code>.vrp</code> file in the sidebar. Processed strictly in memory.
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c2:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">Step 2</div>
+                    <div class="step-title">Run Benchmark (≤ 30s)</div>
+                    <p class="step-desc">
+                        Compute feasible routes using our custom Clarke-Wright + Ruin-and-Recreate
+                        + Granular Local Search solver with independent validation.
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c3:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">Step 3</div>
+                    <div class="step-title">Explore &amp; Compare</div>
+                    <p class="step-desc">
+                        Inspect interactive Plotly route maps, vehicle utilization charts,
+                        stop sequences, and what-if operational scenarios.
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-            **Supported Format Requirements:**
-            - `TYPE : CVRP`
-            - `EDGE_WEIGHT_TYPE : EUC_2D`
-            - `DIMENSION` and `CAPACITY` headers
-            - `NODE_COORD_SECTION`, `DEMAND_SECTION`, and `DEPOT_SECTION` (single depot, demand `0`)
-            """
-        )
+        st.markdown("<br>", unsafe_allow_html=True)
+        with st.expander("Supported .vrp Format Specification", expanded=True):
+            st.markdown(
+                """
+                - `TYPE : CVRP`
+                - `EDGE_WEIGHT_TYPE : EUC_2D`
+                - `DIMENSION` and `CAPACITY` headers
+                - `NODE_COORD_SECTION`, `DEMAND_SECTION`, and `DEPOT_SECTION` (single depot with demand `0`)
+                """
+            )
         return
 
     tab_bench, tab_scenario, tab_method = st.tabs(
         [
-            "Default Benchmark Results",
-            "Operational Scenario & What-If Analysis",
-            "Methodology & Validation Rules",
+            "📊 Default Benchmark Results",
+            "⚖️ Operational Scenario & What-If Analysis",
+            "📘 Methodology & Validation Rules",
         ]
     )
 
@@ -421,6 +823,31 @@ def main() -> None:
                     if sc_res.validation.route_loads
                     else [0.0]
                 )
+                b_avg_u = round(sum(b_utils) / len(b_utils), 1)
+                s_avg_u = round(sum(s_utils) / len(s_utils), 1)
+
+                d1, d2, d3 = st.columns(3)
+                if bench_res_stored.total_distance is not None and sc_res.total_distance is not None:
+                    d1.metric(
+                        "Scenario Total Distance",
+                        f"{sc_res.total_distance:,}",
+                        delta=f"{sc_res.total_distance - bench_res_stored.total_distance:+,}",
+                        delta_color="inverse",
+                    )
+                else:
+                    d1.metric("Scenario Total Distance", "N/A")
+                d2.metric(
+                    "Scenario Vehicles",
+                    sc_res.vehicles_used,
+                    delta=f"{sc_res.vehicles_used - bench_res_stored.vehicles_used:+d}",
+                    delta_color="inverse",
+                )
+                d3.metric(
+                    "Scenario Avg Utilization",
+                    f"{s_avg_u:.1f}%",
+                    delta=f"{s_avg_u - b_avg_u:+.1f}%",
+                )
+
                 comp_df = pd.DataFrame(
                     [
                         {
@@ -442,8 +869,8 @@ def main() -> None:
                         },
                         {
                             "Metric": "Avg Capacity Utilization (%)",
-                            "Default Benchmark": round(sum(b_utils) / len(b_utils), 1),
-                            "Scenario": round(sum(s_utils) / len(s_utils), 1),
+                            "Default Benchmark": b_avg_u,
+                            "Scenario": s_avg_u,
                         },
                         {
                             "Metric": "Effective Capacity",
@@ -457,7 +884,44 @@ def main() -> None:
                         },
                     ]
                 )
-                st.dataframe(comp_df, use_container_width=True, hide_index=True)
+                tbl_col, chart_col = st.columns([1.1, 1.2])
+                with tbl_col:
+                    st.dataframe(comp_df, use_container_width=True, hide_index=True)
+                with chart_col:
+                    if bench_res_stored.total_distance is not None and sc_res.total_distance is not None:
+                        fig_comp = go.Figure(
+                            data=[
+                                go.Bar(
+                                    name="Default Benchmark",
+                                    x=["Total Distance", "Vehicles × 1,000", "Avg Util (%) × 100"],
+                                    y=[
+                                        bench_res_stored.total_distance,
+                                        bench_res_stored.vehicles_used * 1000,
+                                        b_avg_u * 100,
+                                    ],
+                                    marker_color="#0F4C81",
+                                ),
+                                go.Bar(
+                                    name="Scenario",
+                                    x=["Total Distance", "Vehicles × 1,000", "Avg Util (%) × 100"],
+                                    y=[
+                                        sc_res.total_distance,
+                                        sc_res.vehicles_used * 1000,
+                                        s_avg_u * 100,
+                                    ],
+                                    marker_color="#059669",
+                                ),
+                            ]
+                        )
+                        fig_comp.update_layout(
+                            barmode="group",
+                            title="Baseline vs. Scenario Comparison (Scaled)",
+                            plot_bgcolor="#FFFFFF",
+                            paper_bgcolor="#FFFFFF",
+                            height=300,
+                            margin=dict(l=20, r=20, t=40, b=20),
+                        )
+                        st.plotly_chart(fig_comp, use_container_width=True)
 
             _render_result_view(sc_inst_stored, sc_res, key_prefix="scenario")
 
