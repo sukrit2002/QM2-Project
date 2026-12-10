@@ -143,3 +143,23 @@ def test_scenario_isolation_and_infeasible_capacity():
     res_inf = solve_cvrp(inst, time_limit_seconds=1.0, seed=42, capacity_override=5)
     assert not res_inf.is_feasible
     assert res_inf.total_distance is None
+
+
+def test_progress_callback_preserves_determinism_and_history():
+    inst = parse_vrp_text(SAMPLE_VRP)
+    snapshots = []
+    res_no_cb = solve_cvrp(inst, time_limit_seconds=1.0, seed=42)
+    res_with_cb = solve_cvrp(
+        inst,
+        time_limit_seconds=1.0,
+        seed=42,
+        progress_callback=snapshots.append,
+    )
+
+    assert res_with_cb.is_feasible
+    assert res_with_cb.routes == res_no_cb.routes
+    assert res_with_cb.total_distance == res_no_cb.total_distance
+    assert len(res_with_cb.convergence_history) >= 1
+    assert len(snapshots) >= 1
+    assert snapshots[-1].best_total_distance == res_with_cb.total_distance
+

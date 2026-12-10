@@ -10,11 +10,11 @@ Strictly adheres to MANDATORY_PROJECT_REQUIREMENTS.md:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import random
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -22,6 +22,19 @@ from cvrp_core import CVRPInstance, ValidationResult, validate_routes
 
 DEFAULT_TIME_LIMIT_SECONDS = 30.0
 DEFAULT_SEED = 42
+
+
+@dataclass
+class ProgressSnapshot:
+    """Lightweight live snapshot emitted during optimization."""
+
+    elapsed_seconds: float
+    iterations_completed: int
+    best_total_distance: int
+    vehicles_used: int
+    time_to_best_seconds: float
+    best_routes: list[list[int]]
+    convergence_history: list[tuple[float, int, int]]
 
 
 @dataclass
@@ -44,6 +57,7 @@ class SolveResult:
     max_vehicles: int | None
     iterations_completed: int
     status_message: str
+    convergence_history: list[tuple[float, int, int]] = field(default_factory=list)
 
 
 def build_scaled_instance(instance: CVRPInstance, demand_scale: float = 1.0) -> CVRPInstance:
@@ -487,6 +501,7 @@ def solve_cvrp(
     max_vehicles: int | None = None,
     demand_scale: float = 1.0,
     mode_label: str | None = None,
+    progress_callback: Callable[[ProgressSnapshot], None] | None = None,
 ) -> SolveResult:
     """Solve CVRP afresh within a monotonic wall-clock deadline and validate the result."""
     start_time = time.monotonic()
@@ -569,6 +584,27 @@ def solve_cvrp(
     best_dist = math.inf
     best_found_monotonic: float | None = None
     time_to_best: float | None = None
+    convergence_history: list[tuple[float, int, int]] = []
+    last_cb_time = start_time
+    iterations = 0
+
+    def _emit_snapshot(now: float) -> None:
+        nonlocal last_cb_time
+        if progress_callback is None or best_routes_idx is None or time_to_best is None:
+            return
+        last_cb_time = now
+        mapped_routes = [[node_ids[i] for i in r] for r in best_routes_idx]
+        progress_callback(
+            ProgressSnapshot(
+                elapsed_seconds=now - start_time,
+                iterations_completed=iterations,
+                best_total_distance=int(best_dist),
+                vehicles_used=len(best_routes_idx),
+                time_to_best_seconds=time_to_best,
+                best_routes=mapped_routes,
+                convergence_history=list(convergence_history),
+            )
+        )
 
     def record_candidate(cand_routes: list[list[int]], cand_loads: list[int | float]) -> int:
         nonlocal best_routes_idx, best_loads, best_dist, best_found_monotonic, time_to_best
@@ -586,6 +622,11 @@ def solve_cvrp(
             best_loads = cand_loads[:]
             best_found_monotonic = now
             time_to_best = now - start_time
+            convergence_history.append((time_to_best, int(best_dist), len(best_routes_idx)))
+            if progress_callback is not None and (
+                now - last_cb_time >= 0.4 or len(convergence_history) <= 2
+            ):
+                _emit_snapshot(now)
         return cand_dist
 
     # Phase 1: Multi-lambda Clarke-Wright construction + Local Search
@@ -620,7 +661,6 @@ def solve_cvrp(
             current_loads = cw_loads[:]
 
     # Phase 2: Iterated Ruin-and-Recreate + Granular Local Search with early convergence stop
-    iterations = 0
     no_improve_iters = 0
     last_improve_time = time.monotonic()
     while time.monotonic() < deadline:
@@ -660,11 +700,15 @@ def solve_cvrp(
             current_loads = cand_loads
             current_dist = cand_dist
 
+        now_loop = time.monotonic()
+        if progress_callback is not None and (now_loop - last_cb_time >= 0.85):
+            _emit_snapshot(now_loop)
+
         # Early-stop when converged (plateaued for >= 350 iters and >= 4.0s since last improvement)
         if (
             best_routes_idx is not None
             and no_improve_iters >= 350
-            and (time.monotonic() - last_improve_time) >= 4.0
+            and (now_loop - last_improve_time) >= 4.0
         ):
             break
 
@@ -709,4 +753,5 @@ def solve_cvrp(
         max_vehicles=max_vehicles,
         iterations_completed=iterations,
         status_message=status_msg,
+        convergence_history=convergence_history if validation.is_valid else [],
     )

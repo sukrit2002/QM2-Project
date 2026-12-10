@@ -15,6 +15,7 @@ from cvrp_core import CVRPInstance, VRPParseError, parse_vrp_text
 from cvrp_solver import (
     DEFAULT_SEED,
     DEFAULT_TIME_LIMIT_SECONDS,
+    ProgressSnapshot,
     SolveResult,
     build_scaled_instance,
     solve_cvrp,
@@ -187,8 +188,233 @@ def _clear_session_data() -> None:
         "benchmark_result",
         "scenario_result",
         "scenario_instance",
+        "run_benchmark_now",
     ):
         st.session_state.pop(key, None)
+
+
+def _plot_prepared_nodes(instance: CVRPInstance) -> go.Figure:
+    """Plot the parsed depot and customer nodes immediately upon upload."""
+    fig = go.Figure()
+    demands = [instance.demands[c] for c in instance.customer_ids]
+    max_dem = max(demands, default=1) or 1
+    sizes = [6 + 10 * (d / max_dem) for d in demands]
+    cx = [instance.coords[c][0] for c in instance.customer_ids]
+    cy = [instance.coords[c][1] for c in instance.customer_ids]
+    hover = [
+        f"<b>Customer {c}</b><br>Demand: {instance.demands[c]}<br>"
+        f"Coords: ({instance.coords[c][0]}, {instance.coords[c][1]})"
+        for c in instance.customer_ids
+    ]
+    fig.add_trace(
+        go.Scatter(
+            x=cx,
+            y=cy,
+            mode="markers",
+            name="Customers (sized & colored by demand)",
+            marker=dict(
+                size=sizes,
+                color=demands,
+                colorscale="Blues",
+                showscale=True,
+                colorbar=dict(title="Demand", thickness=12),
+                line=dict(width=0.6, color="#1E3A5F"),
+                opacity=0.85,
+            ),
+            text=hover,
+            hoverinfo="text",
+        )
+    )
+    dx, dy = instance.coords[instance.depot_id]
+    fig.add_trace(
+        go.Scatter(
+            x=[dx],
+            y=[dy],
+            mode="markers",
+            marker=dict(size=24, color="rgba(220, 38, 38, 0.20)"),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[dx],
+            y=[dy],
+            mode="markers",
+            name=f"Central Depot ({instance.depot_id})",
+            marker=dict(
+                size=16,
+                color="#DC2626",
+                symbol="star",
+                line=dict(width=1.5, color="#FFFFFF"),
+            ),
+            text=[f"<b>Depot {instance.depot_id}</b><br>Coords: ({dx}, {dy})"],
+            hoverinfo="text",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Prepared Network Nodes — {instance.name} ({len(instance.customer_ids)} Customers + Depot)",
+            font=dict(size=15, color="#0F172A"),
+        ),
+        xaxis=dict(title="X Coordinate", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Y Coordinate", gridcolor="#E2E8F0"),
+        plot_bgcolor="#F8FAFC",
+        paper_bgcolor="#FFFFFF",
+        height=500,
+        margin=dict(l=40, r=40, t=50, b=40),
+        hovermode="closest",
+    )
+    fig.update_yaxes(scaleanchor="x", scaleratio=1)
+    return fig
+
+
+def _plot_live_routes(
+    instance: CVRPInstance,
+    routes: list[list[int]],
+    best_dist: int,
+    elapsed_s: float,
+) -> go.Figure:
+    """Lightweight live Plotly map of routes connecting nodes during optimization."""
+    fig = go.Figure()
+    palette = px.colors.qualitative.Bold + px.colors.qualitative.Safe
+    for idx, route in enumerate(routes):
+        color = palette[idx % len(palette)]
+        rx = [instance.coords[nid][0] for nid in route]
+        ry = [instance.coords[nid][1] for nid in route]
+        fig.add_trace(
+            go.Scatter(
+                x=rx,
+                y=ry,
+                mode="lines+markers",
+                line=dict(width=1.8, color=color),
+                marker=dict(size=5, color=color),
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+    dx, dy = instance.coords[instance.depot_id]
+    fig.add_trace(
+        go.Scatter(
+            x=[dx],
+            y=[dy],
+            mode="markers",
+            marker=dict(size=14, color="#DC2626", symbol="star", line=dict(width=1.2, color="#FFFFFF")),
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Live Route Connections — Best Distance: {best_dist:,} ({len(routes)} vehicles @ {elapsed_s:.1f}s)",
+            font=dict(size=14, color="#0F172A"),
+        ),
+        xaxis=dict(title="X Coordinate", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Y Coordinate", gridcolor="#E2E8F0"),
+        plot_bgcolor="#F8FAFC",
+        paper_bgcolor="#FFFFFF",
+        height=440,
+        margin=dict(l=30, r=20, t=45, b=30),
+    )
+    fig.update_yaxes(scaleanchor="x", scaleratio=1)
+    return fig
+
+
+def _plot_convergence_history(
+    history: list[tuple[float, int, int]],
+    title: str = "How the Best Solution Was Found (Convergence)",
+    height: int = 340,
+) -> go.Figure:
+    """Plot best feasible total integer distance vs. elapsed wall-clock time."""
+    if not history:
+        return go.Figure()
+    times = [h[0] for h in history]
+    dists = [h[1] for h in history]
+    vehs = [h[2] for h in history]
+    fig = go.Figure(
+        go.Scatter(
+            x=times,
+            y=dists,
+            mode="lines+markers",
+            line=dict(color="#0F4C81", width=2.5, shape="hv"),
+            marker=dict(size=7, color="#059669", line=dict(width=1, color="#FFFFFF")),
+            text=[f"Elapsed: {t:.2f}s<br>Distance: {d:,}<br>Vehicles: {v}" for t, d, v in history],
+            hoverinfo="text",
+            name="Best Feasible Distance",
+        )
+    )
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14, color="#0F172A")),
+        xaxis=dict(title="Elapsed Optimization Time (s)", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Best Total Integer Distance", gridcolor="#E2E8F0"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=height,
+        margin=dict(l=30, r=20, t=45, b=35),
+    )
+    return fig
+
+
+def _run_with_live_stream(
+    instance: CVRPInstance,
+    *,
+    time_limit_seconds: float,
+    seed: int,
+    capacity_override: int | float | None = None,
+    max_vehicles: int | None = None,
+    demand_scale: float = 1.0,
+    mode_label: str = "Default Benchmark Mode",
+) -> SolveResult:
+    """Execute solve_cvrp while streaming live route connections and convergence to the UI."""
+    live_box = st.empty()
+    with live_box.container():
+        st.subheader(f"Live Optimization Stream — {mode_label}")
+        prog_bar = st.progress(0.0, text="Constructing initial routes and searching...")
+        kpi_slot = st.empty()
+        col_map, col_conv = st.columns([1.35, 1.0])
+        map_slot = col_map.empty()
+        conv_slot = col_conv.empty()
+
+        def on_progress(snap: ProgressSnapshot) -> None:
+            pct = min(1.0, snap.elapsed_seconds / max(0.1, time_limit_seconds))
+            prog_bar.progress(
+                pct,
+                text=f"Searching... {snap.elapsed_seconds:.1f}s / {time_limit_seconds:.0f}s | Best Distance: {snap.best_total_distance:,}",
+            )
+            with kpi_slot.container():
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Current Best Distance", f"{snap.best_total_distance:,}")
+                k2.metric("Vehicles Used", snap.vehicles_used)
+                k3.metric("Elapsed / Limit", f"{snap.elapsed_seconds:.1f}s / {time_limit_seconds:.0f}s")
+                k4.metric("Iterations", f"{snap.iterations_completed:,}")
+
+            map_slot.plotly_chart(
+                _plot_live_routes(instance, snap.best_routes, snap.best_total_distance, snap.elapsed_seconds),
+                use_container_width=True,
+                key=f"live_map_{snap.iterations_completed}_{snap.best_total_distance}",
+            )
+            conv_slot.plotly_chart(
+                _plot_convergence_history(
+                    snap.convergence_history,
+                    title="Live Convergence (Best Distance vs. Time)",
+                    height=440,
+                ),
+                use_container_width=True,
+                key=f"live_conv_{snap.iterations_completed}_{snap.best_total_distance}",
+            )
+
+        result = solve_cvrp(
+            instance,
+            time_limit_seconds=time_limit_seconds,
+            seed=seed,
+            capacity_override=capacity_override,
+            max_vehicles=max_vehicles,
+            demand_scale=demand_scale,
+            mode_label=mode_label,
+            progress_callback=on_progress,
+        )
+    live_box.empty()
+    return result
 
 
 def _build_route_dataframe(instance: CVRPInstance, result: SolveResult) -> pd.DataFrame:
@@ -541,6 +767,16 @@ def _render_result_view(
     with chart_r:
         st.plotly_chart(_plot_distance_vs_stops(df_routes), use_container_width=True)
 
+    if result.convergence_history:
+        st.plotly_chart(
+            _plot_convergence_history(
+                result.convergence_history,
+                title="How the Best Solution Was Found (Convergence History)",
+                height=340,
+            ),
+            use_container_width=True,
+        )
+
     st.subheader("Single-Route Inspector")
     chosen_route = st.selectbox(
         "Select a vehicle route to inspect stop-by-stop",
@@ -662,13 +898,7 @@ def main() -> None:
                 f"seed `{DEFAULT_SEED}`."
             )
             if st.button("Run Default Benchmark Mode", type="primary", use_container_width=True):
-                with st.spinner("Running Default Benchmark Mode (up to 30 seconds)..."):
-                    st.session_state["benchmark_result"] = solve_cvrp(
-                        instance,
-                        time_limit_seconds=DEFAULT_TIME_LIMIT_SECONDS,
-                        seed=DEFAULT_SEED,
-                        mode_label="Default Benchmark Mode",
-                    )
+                st.session_state["run_benchmark_now"] = True
 
     if parse_error:
         st.error(f"Could not parse uploaded `.vrp` file: {parse_error}")
@@ -740,12 +970,21 @@ def main() -> None:
     )
 
     with tab_bench:
+        if st.session_state.pop("run_benchmark_now", False):
+            st.session_state["benchmark_result"] = _run_with_live_stream(
+                instance,
+                time_limit_seconds=DEFAULT_TIME_LIMIT_SECONDS,
+                seed=DEFAULT_SEED,
+                mode_label="Default Benchmark Mode",
+            )
         bench_res: SolveResult | None = st.session_state.get("benchmark_result")
         if bench_res is None:
             st.info(
-                "Click **Run Default Benchmark Mode** in the sidebar to compute the "
-                "baseline CVRP routing plan."
+                "Network nodes have been prepared from your uploaded `.vrp` file. "
+                "Click **Run Default Benchmark Mode** in the sidebar to watch the solver "
+                "connect routes and detect the best feasible solution live."
             )
+            st.plotly_chart(_plot_prepared_nodes(instance), use_container_width=True)
         else:
             _render_result_view(instance, bench_res, key_prefix="benchmark")
 
@@ -787,18 +1026,17 @@ def main() -> None:
             )
 
         if st.button("Run Scenario Analysis", type="primary"):
-            with st.spinner("Optimizing operational scenario..."):
-                sc_inst = build_scaled_instance(instance, demand_scale=demand_scale)
-                st.session_state["scenario_instance"] = sc_inst
-                st.session_state["scenario_result"] = solve_cvrp(
-                    instance,
-                    time_limit_seconds=sc_time_limit,
-                    seed=DEFAULT_SEED,
-                    capacity_override=cap_override,
-                    max_vehicles=int(max_vehicles) if max_vehicles is not None else None,
-                    demand_scale=demand_scale,
-                    mode_label="Scenario Mode",
-                )
+            sc_inst = build_scaled_instance(instance, demand_scale=demand_scale)
+            st.session_state["scenario_instance"] = sc_inst
+            st.session_state["scenario_result"] = _run_with_live_stream(
+                instance,
+                time_limit_seconds=sc_time_limit,
+                seed=DEFAULT_SEED,
+                capacity_override=cap_override,
+                max_vehicles=int(max_vehicles) if max_vehicles is not None else None,
+                demand_scale=demand_scale,
+                mode_label="Scenario Mode",
+            )
 
         sc_res: SolveResult | None = st.session_state.get("scenario_result")
         sc_inst_stored: CVRPInstance | None = st.session_state.get("scenario_instance")
