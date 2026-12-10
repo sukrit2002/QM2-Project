@@ -1042,8 +1042,38 @@ def main() -> None:
         sc_inst_stored: CVRPInstance | None = st.session_state.get("scenario_instance")
         bench_res_stored: SolveResult | None = st.session_state.get("benchmark_result")
 
+        st.subheader("Fleet Configuration Cost Estimator")
+        st.caption(
+            "Managerial cost comparison (kept separate from the Default Benchmark distance objective)."
+        )
+        cost_c1, cost_c2 = st.columns(2)
+        with cost_c1:
+            fixed_per_vehicle = st.number_input(
+                "Fixed Cost per Vehicle ($ / day)",
+                min_value=0.0,
+                value=250.0,
+                step=25.0,
+                key="scenario_fixed_cost",
+            )
+        with cost_c2:
+            var_per_dist = st.number_input(
+                "Variable Cost per Distance Unit ($ / unit)",
+                min_value=0.0,
+                value=1.0,
+                step=0.1,
+                key="scenario_var_cost",
+            )
+
         if sc_res is not None and sc_inst_stored is not None:
+            sc_fixed_total = sc_res.vehicles_used * fixed_per_vehicle
+            sc_var_total = (sc_res.total_distance or 0) * var_per_dist
+            sc_total_cost = sc_fixed_total + sc_var_total
+
             if bench_res_stored is not None:
+                b_fixed_total = bench_res_stored.vehicles_used * fixed_per_vehicle
+                b_var_total = (bench_res_stored.total_distance or 0) * var_per_dist
+                b_total_cost = b_fixed_total + b_var_total
+
                 st.subheader("Baseline vs. Scenario Comparison")
                 b_utils = (
                     [
@@ -1064,7 +1094,7 @@ def main() -> None:
                 b_avg_u = round(sum(b_utils) / len(b_utils), 1)
                 s_avg_u = round(sum(s_utils) / len(s_utils), 1)
 
-                d1, d2, d3 = st.columns(3)
+                d1, d2, d3, d4 = st.columns(4)
                 if bench_res_stored.total_distance is not None and sc_res.total_distance is not None:
                     d1.metric(
                         "Scenario Total Distance",
@@ -1085,6 +1115,15 @@ def main() -> None:
                     f"{s_avg_u:.1f}%",
                     delta=f"{s_avg_u - b_avg_u:+.1f}%",
                 )
+                if sc_res.is_feasible and bench_res_stored.is_feasible:
+                    d4.metric(
+                        "Scenario Operating Cost",
+                        f"${sc_total_cost:,.2f}",
+                        delta=f"${sc_total_cost - b_total_cost:+,.2f}",
+                        delta_color="inverse",
+                    )
+                else:
+                    d4.metric("Scenario Operating Cost", "N/A")
 
                 comp_df = pd.DataFrame(
                     [
@@ -1109,6 +1148,21 @@ def main() -> None:
                             "Metric": "Avg Capacity Utilization (%)",
                             "Default Benchmark": b_avg_u,
                             "Scenario": s_avg_u,
+                        },
+                        {
+                            "Metric": "Fixed Fleet Cost ($)",
+                            "Default Benchmark": round(b_fixed_total, 2),
+                            "Scenario": round(sc_fixed_total, 2),
+                        },
+                        {
+                            "Metric": "Variable Distance Cost ($)",
+                            "Default Benchmark": round(b_var_total, 2),
+                            "Scenario": round(sc_var_total, 2),
+                        },
+                        {
+                            "Metric": "Total Operating Cost ($)",
+                            "Default Benchmark": round(b_total_cost, 2),
+                            "Scenario": round(sc_total_cost, 2),
                         },
                         {
                             "Metric": "Effective Capacity",
