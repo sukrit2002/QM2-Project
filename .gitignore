@@ -1,0 +1,48 @@
+# Mandatory local development log
+NOTE.md
+
+# CVRP input instances (including instructor-provided benchmarks)
+*.vrp
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.virtualenv/
+
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Temporary files, logs, and private test-output folders
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+logs/
+test_output/
+test_outputs/
+test-output/
+test-outputs/
+private_outputs/
+
+# Credentials, environment variables, and Streamlit secrets
+.env
+.env.*
+*.pem
+*.key
+.streamlit/secrets.toml
+secrets.toml
+
+# OS and IDE files
+.DS_Store
+Thumbs.db

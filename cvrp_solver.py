@@ -1,0 +1,712 @@
+"""Custom CVRP heuristic/metaheuristic solver (Clarke-Wright + Ruin-and-Recreate + Local Search).
+
+Strictly adheres to MANDATORY_PROJECT_REQUIREMENTS.md:
+- No external routing/optimization solvers or precomputed routes.
+- Monotonic 30-second (configurable) hard wall-clock deadline covering distance matrix,
+  preprocessing, construction, local search, and restarts.
+- Fresh start per run (no caching or warm starts across runs).
+- Independent post-run validation via cvrp_core.validate_routes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import random
+import time
+from typing import Sequence
+
+import numpy as np
+
+from cvrp_core import CVRPInstance, ValidationResult, validate_routes
+
+DEFAULT_TIME_LIMIT_SECONDS = 30.0
+DEFAULT_SEED = 42
+
+
+@dataclass
+class SolveResult:
+    """Complete output of a CVRP solver run."""
+
+    routes: list[list[int]]
+    total_distance: int | None
+    vehicles_used: int
+    elapsed_seconds: float
+    time_to_best_seconds: float | None
+    best_found_monotonic: float | None
+    is_feasible: bool
+    validation: ValidationResult
+    seed: int
+    time_limit_seconds: float
+    mode_label: str
+    effective_capacity: int | float
+    demand_scale: float
+    max_vehicles: int | None
+    iterations_completed: int
+    status_message: str
+
+
+def build_scaled_instance(instance: CVRPInstance, demand_scale: float = 1.0) -> CVRPInstance:
+    """Return a fresh CVRPInstance with customer demands scaled by demand_scale."""
+    if demand_scale == 1.0:
+        return instance
+    new_demands: dict[int, int | float] = {}
+    for nid in instance.node_ids:
+        if nid == instance.depot_id:
+            new_demands[nid] = 0
+        else:
+            scaled = round(instance.demands[nid] * demand_scale, 4)
+            if float(scaled).is_integer():
+                scaled = int(scaled)
+            new_demands[nid] = scaled
+    return CVRPInstance(
+        name=instance.name,
+        instance_type=instance.instance_type,
+        dimension=instance.dimension,
+        edge_weight_type=instance.edge_weight_type,
+        capacity=instance.capacity,
+        depot_id=instance.depot_id,
+        node_ids=instance.node_ids,
+        coords=instance.coords,
+        demands=new_demands,
+        customer_ids=instance.customer_ids,
+    )
+
+
+def _compute_distance_matrix(
+    node_ids: Sequence[int], coords: dict[int, tuple[float, float]]
+) -> list[list[int]]:
+    """Compute full integer EUC_2D distance matrix using floor(hypot(dx, dy) + 0.5)."""
+    arr = np.array([coords[nid] for nid in node_ids], dtype=np.float64)
+    dx = arr[:, 0:1] - arr[None, :, 0]
+    dy = arr[:, 1:2] - arr[None, :, 1]
+    mat = np.floor(np.hypot(dx, dy) + 0.5).astype(np.int64)
+    return mat.tolist()
+
+
+def _route_distance(route: list[int], dist: list[list[int]]) -> int:
+    """Compute integer distance of a single route (indices including depot at both ends)."""
+    total = 0
+    for i in range(len(route) - 1):
+        total += dist[route[i]][route[i + 1]]
+    return total
+
+
+def _intra_2opt(route: list[int], dist: list[list[int]], deadline: float) -> bool:
+    """First-improvement intra-route 2-opt. Returns True if improved."""
+    improved_any = False
+    n = len(route)
+    if n <= 4:
+        return False
+    improved = True
+    while improved:
+        if time.monotonic() >= deadline:
+            break
+        improved = False
+        for i in range(1, n - 2):
+            a, b = route[i - 1], route[i]
+            dab = dist[a][b]
+            for j in range(i + 1, n - 1):
+                c, d = route[j], route[j + 1]
+                if dist[a][c] + dist[b][d] < dab + dist[c][d]:
+                    route[i : j + 1] = reversed(route[i : j + 1])
+                    improved = True
+                    improved_any = True
+                    dab = dist[a][route[i]]
+                    break
+            if improved:
+                break
+    return improved_any
+
+
+def _clarke_wright_savings(
+    n_nodes: int,
+    depot_idx: int,
+    customer_indices: list[int],
+    demands: list[int | float],
+    capacity: int | float,
+    dist: list[list[int]],
+    lam: float = 1.0,
+    noise_rng: random.Random | None = None,
+    deadline: float = float("inf"),
+) -> list[list[int]]:
+    """Constructive parallel Clarke-Wright savings heuristic."""
+    # Start with one route per customer: [depot, c, depot]
+    routes: dict[int, list[int]] = {}
+    route_load: dict[int, int | float] = {}
+    cust_route: list[int] = [-1] * n_nodes
+
+    for rid, c in enumerate(customer_indices):
+        routes[rid] = [depot_idx, c, depot_idx]
+        route_load[rid] = demands[c]
+        cust_route[c] = rid
+
+    # Compute savings for all customer pairs
+    savings: list[tuple[float, int, int]] = []
+    d0 = dist[depot_idx]
+    m = len(customer_indices)
+    for idx_i in range(m):
+        if (idx_i & 31) == 0 and time.monotonic() >= deadline:
+            break
+        i = customer_indices[idx_i]
+        d0i = d0[i]
+        di = dist[i]
+        for idx_j in range(idx_i + 1, m):
+            j = customer_indices[idx_j]
+            s = d0i + d0[j] - lam * di[j]
+            if noise_rng is not None:
+                s *= noise_rng.uniform(0.95, 1.05)
+            if s > 0:
+                savings.append((s, i, j))
+
+    savings.sort(key=lambda x: x[0], reverse=True)
+
+    for _, i, j in savings:
+        if time.monotonic() >= deadline:
+            break
+        ri = cust_route[i]
+        rj = cust_route[j]
+        if ri == rj:
+            continue
+        if route_load[ri] + route_load[rj] > capacity:
+            continue
+
+        route_i = routes[ri]
+        route_j = routes[rj]
+
+        # Check if i and j are endpoints (adjacent to depot) of their routes
+        i_at_end = route_i[-2] == i
+        i_at_start = route_i[1] == i
+        j_at_start = route_j[1] == j
+        j_at_end = route_j[-2] == j
+
+        if not ((i_at_end or i_at_start) and (j_at_start or j_at_end)):
+            continue
+
+        if i_at_start:
+            route_i.reverse()
+        if j_at_end:
+            route_j.reverse()
+
+        # Merge route_i [0, ..., i, 0] + route_j [0, j, ..., 0]
+        merged = route_i[:-1] + route_j[1:]
+        routes[ri] = merged
+        route_load[ri] += route_load[rj]
+        for node in route_j[1:-1]:
+            cust_route[node] = ri
+        del routes[rj]
+        del route_load[rj]
+
+    return list(routes.values())
+
+
+def _local_search(
+    routes: list[list[int]],
+    route_loads: list[int | float],
+    demands: list[int | float],
+    capacity: int | float,
+    dist: list[list[int]],
+    neighbors: list[list[int]],
+    depot_idx: int,
+    deadline: float,
+) -> tuple[list[list[int]], list[int | float]]:
+    """Granular local search: intra-2opt, relocate (1-0), and swap (1-1)."""
+    # Map each customer index -> (route_idx, pos_in_route)
+    n_nodes = len(dist)
+    cust_loc: list[tuple[int, int]] = [(-1, -1)] * n_nodes
+
+    def update_route_loc(r_idx: int) -> None:
+        r = routes[r_idx]
+        for pos in range(1, len(r) - 1):
+            cust_loc[r[pos]] = (r_idx, pos)
+
+    for r_idx, r in enumerate(routes):
+        _intra_2opt(r, dist, deadline)
+        update_route_loc(r_idx)
+
+    improved = True
+    while improved and time.monotonic() < deadline:
+        improved = False
+
+        # 1. Relocate (1-0) using granular neighbors (full sweep per pass)
+        for r1_idx in range(len(routes)):
+            if time.monotonic() >= deadline:
+                break
+            r1 = routes[r1_idx]
+            pos1 = 1
+            while pos1 < len(r1) - 1:
+                u = r1[pos1]
+                u_dem = demands[u]
+                prev_u = r1[pos1 - 1]
+                next_u = r1[pos1 + 1]
+                rem_gain = dist[prev_u][u] + dist[u][next_u] - dist[prev_u][next_u]
+
+                best_delta = 0
+                best_r2 = -1
+                best_ins_pos = -1
+
+                checked_targets: set[tuple[int, int]] = set()
+                for v in neighbors[u]:
+                    r2_idx, pos2 = cust_loc[v]
+                    if r2_idx < 0:
+                        continue
+                    if r2_idx != r1_idx and route_loads[r2_idx] + u_dem > capacity:
+                        continue
+                    r2 = routes[r2_idx]
+                    for ins_pos in (pos2, pos2 + 1):
+                        if r2_idx == r1_idx and (ins_pos == pos1 or ins_pos == pos1 + 1):
+                            continue
+                        key = (r2_idx, ins_pos)
+                        if key in checked_targets:
+                            continue
+                        checked_targets.add(key)
+                        a = r2[ins_pos - 1]
+                        b = r2[ins_pos]
+                        add_cost = dist[a][u] + dist[u][b] - dist[a][b]
+                        delta = add_cost - rem_gain
+                        if delta < best_delta:
+                            best_delta = delta
+                            best_r2 = r2_idx
+                            best_ins_pos = ins_pos
+
+                if best_delta < 0 and best_r2 >= 0:
+                    r2 = routes[best_r2]
+                    if best_r2 == r1_idx:
+                        r1.pop(pos1)
+                        if best_ins_pos > pos1:
+                            best_ins_pos -= 1
+                        r1.insert(best_ins_pos, u)
+                        _intra_2opt(r1, dist, deadline)
+                        update_route_loc(r1_idx)
+                    else:
+                        r1.pop(pos1)
+                        r2.insert(best_ins_pos, u)
+                        route_loads[r1_idx] -= u_dem
+                        route_loads[best_r2] += u_dem
+                        _intra_2opt(r1, dist, deadline)
+                        _intra_2opt(r2, dist, deadline)
+                        update_route_loc(r1_idx)
+                        update_route_loc(best_r2)
+                    improved = True
+                    # Do not increment pos1 because a new element shifted into pos1
+                    continue
+                pos1 += 1
+
+        if time.monotonic() >= deadline:
+            break
+
+        # 2. Swap (1-1) using granular neighbors (full sweep per pass)
+        for r1_idx in range(len(routes)):
+            if time.monotonic() >= deadline:
+                break
+            r1 = routes[r1_idx]
+            for pos1 in range(1, len(r1) - 1):
+                u = r1[pos1]
+                u_dem = demands[u]
+                a1, b1 = r1[pos1 - 1], r1[pos1 + 1]
+                cost_u = dist[a1][u] + dist[u][b1]
+
+                best_delta = 0
+                best_r2 = -1
+                best_pos2 = -1
+
+                for v in neighbors[u]:
+                    r2_idx, pos2 = cust_loc[v]
+                    if r2_idx <= r1_idx:
+                        continue
+                    r2 = routes[r2_idx]
+                    v_dem = demands[v]
+                    if route_loads[r1_idx] - u_dem + v_dem > capacity:
+                        continue
+                    if route_loads[r2_idx] - v_dem + u_dem > capacity:
+                        continue
+                    a2, b2 = r2[pos2 - 1], r2[pos2 + 1]
+                    old_cost = cost_u + dist[a2][v] + dist[v][b2]
+                    new_cost = (
+                        dist[a1][v] + dist[v][b1] + dist[a2][u] + dist[u][b2]
+                    )
+                    delta = new_cost - old_cost
+                    if delta < best_delta:
+                        best_delta = delta
+                        best_r2 = r2_idx
+                        best_pos2 = pos2
+
+                if best_delta < 0 and best_r2 >= 0:
+                    r2 = routes[best_r2]
+                    v = r2[best_pos2]
+                    r1[pos1] = v
+                    r2[best_pos2] = u
+                    route_loads[r1_idx] += demands[v] - u_dem
+                    route_loads[best_r2] += u_dem - demands[v]
+                    _intra_2opt(r1, dist, deadline)
+                    _intra_2opt(r2, dist, deadline)
+                    update_route_loc(r1_idx)
+                    update_route_loc(best_r2)
+                    improved = True
+                    # Refresh a1, b1, cost_u since r1 may have changed
+                    if pos1 >= len(r1) - 1:
+                        break
+                    a1, b1 = r1[pos1 - 1], r1[pos1 + 1]
+                    u = r1[pos1]
+                    u_dem = demands[u]
+                    cost_u = dist[a1][u] + dist[u][b1]
+
+    # Remove any empty routes [depot, depot]
+    nonempty_routes = []
+    nonempty_loads = []
+    for r, ld in zip(routes, route_loads):
+        if len(r) > 2:
+            nonempty_routes.append(r)
+            nonempty_loads.append(ld)
+    return nonempty_routes, nonempty_loads
+
+
+def _ruin_and_recreate(
+    routes: list[list[int]],
+    route_loads: list[int | float],
+    demands: list[int | float],
+    capacity: int | float,
+    dist: list[list[int]],
+    neighbors: list[list[int]],
+    depot_idx: int,
+    rng: random.Random,
+    max_vehicles: int | None,
+    deadline: float,
+) -> tuple[list[list[int]], list[int | float]]:
+    """Remove a radial or random subset of customers and reinsert with greedy cheapest insertion."""
+    all_customers = [c for r in routes for c in r[1:-1]]
+    n_cust = len(all_customers)
+    if n_cust <= 2:
+        return [r[:] for r in routes], route_loads[:]
+
+    q = rng.randint(max(2, min(8, n_cust // 5)), max(4, min(32, n_cust // 3)))
+    seed_cust = rng.choice(all_customers)
+
+    if rng.random() < 0.7 and neighbors[seed_cust]:
+        # Radial removal around seed_cust
+        pool = [seed_cust] + neighbors[seed_cust]
+        removed_set = set(pool[:q])
+    else:
+        removed_set = set(rng.sample(all_customers, q))
+
+    new_routes: list[list[int]] = []
+    new_loads: list[int | float] = []
+    for r in routes:
+        filtered = [depot_idx] + [c for c in r[1:-1] if c not in removed_set] + [depot_idx]
+        if len(filtered) > 2:
+            new_routes.append(filtered)
+            new_loads.append(sum(demands[c] for c in filtered[1:-1]))
+
+    removed = list(removed_set)
+    rng.shuffle(removed)
+
+    for c in removed:
+        c_dem = demands[c]
+        best_cost = math.inf
+        best_r_idx = -1
+        best_pos = -1
+
+        for r_idx, r in enumerate(new_routes):
+            if new_loads[r_idx] + c_dem > capacity:
+                continue
+            for pos in range(1, len(r)):
+                delta = dist[r[pos - 1]][c] + dist[c][r[pos]] - dist[r[pos - 1]][r[pos]]
+                if delta < best_cost:
+                    best_cost = delta
+                    best_r_idx = r_idx
+                    best_pos = pos
+
+        if best_r_idx >= 0:
+            new_routes[best_r_idx].insert(best_pos, c)
+            new_loads[best_r_idx] += c_dem
+        else:
+            # Open a new route if capacity requires it
+            new_routes.append([depot_idx, c, depot_idx])
+            new_loads.append(c_dem)
+
+    # If max_vehicles is set and exceeded, try to consolidate smallest routes
+    if max_vehicles is not None and len(new_routes) > max_vehicles:
+        # Sort routes by number of customers ascending and try to empty smallest ones
+        order = sorted(range(len(new_routes)), key=lambda idx: len(new_routes[idx]))
+        for r_idx in order:
+            if len(new_routes) <= max_vehicles or time.monotonic() >= deadline:
+                break
+            custs = new_routes[r_idx][1:-1]
+            # Check if all customers in this route can fit into other routes
+            temp_loads = new_loads[:]
+            placements: list[tuple[int, int, int]] = []
+            can_empty = True
+            for c in custs:
+                c_dem = demands[c]
+                best_t = -1
+                best_p = -1
+                best_d = math.inf
+                for t_idx, tr in enumerate(new_routes):
+                    if t_idx == r_idx:
+                        continue
+                    if temp_loads[t_idx] + c_dem <= capacity:
+                        for pos in range(1, len(tr)):
+                            delta = dist[tr[pos - 1]][c] + dist[c][tr[pos]] - dist[tr[pos - 1]][tr[pos]]
+                            if delta < best_d:
+                                best_d = delta
+                                best_t = t_idx
+                                best_p = pos
+                if best_t < 0:
+                    can_empty = False
+                    break
+                placements.append((c, best_t, best_p))
+                temp_loads[best_t] += c_dem
+            if can_empty:
+                for c, t_idx, pos in placements:
+                    # Recompute safe position in target route
+                    tr = new_routes[t_idx]
+                    best_p = 1
+                    best_d = math.inf
+                    for p in range(1, len(tr)):
+                        delta = dist[tr[p - 1]][c] + dist[c][tr[p]] - dist[tr[p - 1]][tr[p]]
+                        if delta < best_d:
+                            best_d = delta
+                            best_p = p
+                    tr.insert(best_p, c)
+                    new_loads[t_idx] += demands[c]
+                new_routes[r_idx] = []
+                new_loads[r_idx] = 0
+        nonempty = [(r, ld) for r, ld in zip(new_routes, new_loads) if r]
+        new_routes = [r for r, _ in nonempty]
+        new_loads = [ld for _, ld in nonempty]
+
+    return new_routes, new_loads
+
+
+def solve_cvrp(
+    instance: CVRPInstance,
+    *,
+    time_limit_seconds: float = DEFAULT_TIME_LIMIT_SECONDS,
+    seed: int = DEFAULT_SEED,
+    capacity_override: int | float | None = None,
+    max_vehicles: int | None = None,
+    demand_scale: float = 1.0,
+    mode_label: str | None = None,
+) -> SolveResult:
+    """Solve CVRP afresh within a monotonic wall-clock deadline and validate the result."""
+    start_time = time.monotonic()
+    effective_limit = min(float(time_limit_seconds), DEFAULT_TIME_LIMIT_SECONDS)
+    if effective_limit <= 0:
+        effective_limit = 0.1
+    # Leave a small safety margin (0.15s) for final validation/packaging
+    deadline = start_time + max(0.05, effective_limit - 0.15)
+
+    effective_instance = build_scaled_instance(instance, demand_scale=demand_scale)
+    effective_capacity = (
+        capacity_override if capacity_override is not None else effective_instance.capacity
+    )
+    is_default_mode = (
+        capacity_override is None
+        and max_vehicles is None
+        and demand_scale == 1.0
+        and effective_limit == DEFAULT_TIME_LIMIT_SECONDS
+        and seed == DEFAULT_SEED
+    )
+    resolved_mode_label = mode_label or (
+        "Default Benchmark Mode" if is_default_mode else "Scenario Mode"
+    )
+
+    # Quick infeasibility pre-check: any customer demand > effective_capacity
+    over_cap = [
+        cid
+        for cid in effective_instance.customer_ids
+        if effective_instance.demands[cid] > effective_capacity
+    ]
+    if effective_capacity <= 0 or over_cap:
+        elapsed = time.monotonic() - start_time
+        msg = (
+            f"Infeasible: effective capacity ({effective_capacity}) is non-positive or "
+            f"{len(over_cap)} customer(s) exceed vehicle capacity."
+        )
+        empty_val = validate_routes(
+            effective_instance, [], capacity_override=effective_capacity, max_vehicles=max_vehicles
+        )
+        return SolveResult(
+            routes=[],
+            total_distance=None,
+            vehicles_used=0,
+            elapsed_seconds=elapsed,
+            time_to_best_seconds=None,
+            best_found_monotonic=None,
+            is_feasible=False,
+            validation=empty_val,
+            seed=seed,
+            time_limit_seconds=effective_limit,
+            mode_label=resolved_mode_label,
+            effective_capacity=effective_capacity,
+            demand_scale=demand_scale,
+            max_vehicles=max_vehicles,
+            iterations_completed=0,
+            status_message=msg,
+        )
+
+    # Index mapping: internal 0..N-1 <-> actual node IDs
+    node_ids = effective_instance.node_ids
+    id_to_idx = {nid: idx for idx, nid in enumerate(node_ids)}
+    depot_idx = id_to_idx[effective_instance.depot_id]
+    customer_indices = [id_to_idx[cid] for cid in effective_instance.customer_ids]
+    demands_arr = [effective_instance.demands[nid] for nid in node_ids]
+    n_nodes = len(node_ids)
+
+    dist = _compute_distance_matrix(node_ids, effective_instance.coords)
+
+    # Granular neighbor lists (nearest 20 customers per customer)
+    k_neighbors = min(20, max(1, len(customer_indices) - 1))
+    neighbors: list[list[int]] = [[] for _ in range(n_nodes)]
+    for u in customer_indices:
+        du = dist[u]
+        sorted_c = sorted((v for v in customer_indices if v != u), key=lambda v: du[v])
+        neighbors[u] = sorted_c[:k_neighbors]
+
+    rng = random.Random(seed)
+    best_routes_idx: list[list[int]] | None = None
+    best_loads: list[int | float] | None = None
+    best_dist = math.inf
+    best_found_monotonic: float | None = None
+    time_to_best: float | None = None
+
+    def record_candidate(cand_routes: list[list[int]], cand_loads: list[int | float]) -> int:
+        nonlocal best_routes_idx, best_loads, best_dist, best_found_monotonic, time_to_best
+        n_served = sum(len(r) - 2 for r in cand_routes)
+        if n_served != len(customer_indices):
+            return math.inf
+        if any(ld > effective_capacity for ld in cand_loads):
+            return math.inf
+        cand_dist = sum(_route_distance(r, dist) for r in cand_routes)
+        feasible_fleet = max_vehicles is None or len(cand_routes) <= max_vehicles
+        if feasible_fleet and cand_dist < best_dist:
+            now = time.monotonic()
+            best_dist = cand_dist
+            best_routes_idx = [r[:] for r in cand_routes]
+            best_loads = cand_loads[:]
+            best_found_monotonic = now
+            time_to_best = now - start_time
+        return cand_dist
+
+    # Phase 1: Multi-lambda Clarke-Wright construction + Local Search
+    lambdas = [1.0, 0.85, 1.15, 1.3]
+    current_routes: list[list[int]] = []
+    current_loads: list[int | float] = []
+    current_dist = math.inf
+
+    for idx_lam, lam in enumerate(lambdas):
+        if time.monotonic() >= deadline:
+            break
+        noise = rng if idx_lam > 0 else None
+        cw_routes = _clarke_wright_savings(
+            n_nodes=n_nodes,
+            depot_idx=depot_idx,
+            customer_indices=customer_indices,
+            demands=demands_arr,
+            capacity=effective_capacity,
+            dist=dist,
+            lam=lam,
+            noise_rng=noise,
+            deadline=deadline,
+        )
+        cw_loads = [sum(demands_arr[c] for c in r[1:-1]) for r in cw_routes]
+        cw_routes, cw_loads = _local_search(
+            cw_routes, cw_loads, demands_arr, effective_capacity, dist, neighbors, depot_idx, deadline
+        )
+        d = record_candidate(cw_routes, cw_loads)
+        if d < current_dist:
+            current_dist = d
+            current_routes = [r[:] for r in cw_routes]
+            current_loads = cw_loads[:]
+
+    # Phase 2: Iterated Ruin-and-Recreate + Granular Local Search with early convergence stop
+    iterations = 0
+    no_improve_iters = 0
+    last_improve_time = time.monotonic()
+    while time.monotonic() < deadline:
+        iterations += 1
+        prev_best = best_dist
+        base_routes = best_routes_idx if (best_routes_idx is not None and iterations % 5 == 0) else current_routes
+        base_loads = best_loads if (best_loads is not None and iterations % 5 == 0) else current_loads
+        if not base_routes:
+            break
+
+        cand_routes, cand_loads = _ruin_and_recreate(
+            routes=base_routes,
+            route_loads=base_loads,
+            demands=demands_arr,
+            capacity=effective_capacity,
+            dist=dist,
+            neighbors=neighbors,
+            depot_idx=depot_idx,
+            rng=rng,
+            max_vehicles=max_vehicles,
+            deadline=deadline,
+        )
+        cand_routes, cand_loads = _local_search(
+            cand_routes, cand_loads, demands_arr, effective_capacity, dist, neighbors, depot_idx, deadline
+        )
+        cand_dist = record_candidate(cand_routes, cand_loads)
+
+        if best_dist < prev_best:
+            no_improve_iters = 0
+            last_improve_time = time.monotonic()
+        else:
+            no_improve_iters += 1
+
+        # Record-to-record threshold acceptance (up to 1.5% above best)
+        if cand_dist <= best_dist * 1.015:
+            current_routes = cand_routes
+            current_loads = cand_loads
+            current_dist = cand_dist
+
+        # Early-stop when converged (plateaued for >= 350 iters and >= 4.0s since last improvement)
+        if (
+            best_routes_idx is not None
+            and no_improve_iters >= 350
+            and (time.monotonic() - last_improve_time) >= 4.0
+        ):
+            break
+
+    # Convert best_routes_idx (or fallback current_routes) back to actual node IDs
+    final_idx_routes = best_routes_idx if best_routes_idx is not None else current_routes
+    final_routes = [[node_ids[i] for i in r] for r in final_idx_routes]
+
+    validation = validate_routes(
+        effective_instance,
+        final_routes,
+        capacity_override=effective_capacity,
+        max_vehicles=max_vehicles,
+    )
+    elapsed_seconds = time.monotonic() - start_time
+
+    if validation.is_valid:
+        status_msg = (
+            f"Feasible solution found: {len(final_routes)} vehicles, "
+            f"total distance {validation.checked_total_distance}."
+        )
+    else:
+        status_msg = (
+            "No feasible solution found within the time limit and constraints "
+            "(failure to find a solution is not proof of infeasibility). "
+            + "; ".join(validation.errors[:3])
+        )
+
+    return SolveResult(
+        routes=final_routes,
+        total_distance=validation.checked_total_distance if validation.is_valid else None,
+        vehicles_used=len(final_routes),
+        elapsed_seconds=elapsed_seconds,
+        time_to_best_seconds=time_to_best if validation.is_valid else None,
+        best_found_monotonic=best_found_monotonic if validation.is_valid else None,
+        is_feasible=validation.is_valid,
+        validation=validation,
+        seed=seed,
+        time_limit_seconds=effective_limit,
+        mode_label=resolved_mode_label,
+        effective_capacity=effective_capacity,
+        demand_scale=demand_scale,
+        max_vehicles=max_vehicles,
+        iterations_completed=iterations,
+        status_message=status_msg,
+    )
